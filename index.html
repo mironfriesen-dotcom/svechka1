@@ -1,0 +1,1155 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Поставить свечку</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+        }
+        body {
+            background-color: #080504;
+            overflow: hidden;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            font-family: 'Georgia', serif;
+        }
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+        }
+        #ui-layer {
+            position: absolute;
+            bottom: 28px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 12px;
+            z-index: 10;
+            pointer-events: none;
+        }
+        #status-text {
+            color: #f5e6c8;
+            background: rgba(15, 10, 7, 0.78);
+            border: 1px solid rgba(212, 175, 55, 0.35);
+            padding: 10px 22px;
+            border-radius: 6px;
+            font-size: 16px;
+            letter-spacing: 0.5px;
+            text-align: center;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.8);
+            text-shadow: 0 1px 3px #000;
+        }
+        #action-btn {
+            pointer-events: auto;
+            background: linear-gradient(180deg, #4a3518 0%, #2b1e0c 100%);
+            color: #fae6b8;
+            border: 1px solid #c99e42;
+            padding: 12px 26px;
+            font-family: 'Georgia', serif;
+            font-size: 16px;
+            border-radius: 6px;
+            cursor: pointer;
+            box-shadow: 0 4px 15px rgba(0, 0, 0, 0.85);
+            transition: all 0.2s ease;
+        }
+        #action-btn:hover:not(:disabled) {
+            background: linear-gradient(180deg, #634822 0%, #3b2911 100%);
+            transform: translateY(-1px);
+            box-shadow: 0 6px 20px rgba(212, 175, 55, 0.25);
+        }
+        #action-btn:disabled {
+            opacity: 0;
+            pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+<div id="ui-layer">
+    <div id="status-text">Перед тем как взять свечу, совершите два крестных знамения и поясных поклона (0 / 2)</div>
+    <button id="action-btn">Перекреститься и поклониться</button>
+</div>
+
+<canvas id="churchCanvas"></canvas>
+
+<script>
+const canvas = document.getElementById('churchCanvas');
+const ctx = canvas.getContext('2d');
+const statusText = document.getElementById('status-text');
+const actionBtn = document.getElementById('action-btn');
+
+let width, height;
+let time = 0;
+
+// Игровые состояния:
+// 'PRE_PRAY' -> нужно сделать 2 крестных знамения и поклона
+// 'TAKE_CANDLE' -> можно взять свечу со столика
+// 'LIGHT_CANDLE' -> держим свечу в руке, нужно зажечь от другой свечи
+// 'PLACE_CANDLE' -> свеча зажжена, нужно поставить в пустой слот
+// 'POST_PRAY' -> свеча поставлена, можно сделать 1 финальное крестное знамение и поклон
+// 'DONE' -> всё завершено
+let gameState = 'PRE_PRAY';
+let prePrayCount = 0;
+let postPrayDone = false;
+
+// Координаты мыши
+let mouse = { x: 0, y: 0, isDown: false };
+
+// Состояние свечи игрока
+let playerCandle = {
+    x: 0,
+    y: 0,
+    taken: false,
+    lit: false,
+    placed: false,
+    placedSocket: null,
+    burn: 1.0,
+    lightProgress: 0 // от 0 до 1 при поднесении к огню
+};
+
+// Анимация от первого лица (крестное знамение + поклон)
+let fpAnim = {
+    active: false,
+    progress: 0, // 0..1
+    bowOffsetY: 0,
+    bowScale: 1,
+    handX: 0,
+    handY: 0,
+    handAlpha: 0
+};
+
+// Ячейки подсвечника (всего 18: 15 горят, 3 пустых)
+let sockets = [];
+let tableCandlePos = { x: 0, y: 0, flameX: 0, flameY: 0 };
+let unlitTableCandlePos = { x: 0, y: 0 };
+
+// --- ЗВУКОВОЙ ДВИЖОК (WEB AUDIO API) ---
+let audioCtx = null;
+
+function initAudio() {
+    if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        startChurchAmbience();
+    }
+    if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+    }
+}
+
+// Тихий гул собора
+function startChurchAmbience() {
+    const osc1 = audioCtx.createOscillator();
+    const osc2 = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    const filter = audioCtx.createBiquadFilter();
+
+    osc1.type = 'sine';
+    osc1.frequency.value = 65.41; // C2
+    osc2.type = 'triangle';
+    osc2.frequency.value = 98.00; // G2
+
+    filter.type = 'lowpass';
+    filter.frequency.value = 140;
+
+    gain.gain.value = 0.035;
+
+    osc1.connect(filter);
+    osc2.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    osc1.start();
+    osc2.start();
+}
+
+// Звук зажигания фитиля (мягкое шипение огня)
+function playIgniteSound() {
+    initAudio();
+    const bufferSize = audioCtx.sampleRate * 0.45;
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (audioCtx.sampleRate * 0.12));
+    }
+
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = buffer;
+
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 1200;
+    filter.Q.value = 1.2;
+
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(0.18, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.45);
+
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+    noise.start();
+}
+
+// Звук установки свечи в латунный подсвечник (звонкий металлический щелчок + гул)
+function playPlaceCandleSound() {
+    initAudio();
+    const now = audioCtx.currentTime;
+
+    // 1. Металлический звон латуни
+    const freqs = [1180, 1840, 2790];
+    freqs.forEach((f, idx) => {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, now);
+        osc.frequency.exponentialRampToValueAtTime(f * 0.98, now + 0.35);
+
+        gain.gain.setValueAtTime(0.09 / (idx + 1), now);
+        gain.gain.exponentialRampToValueAtTime(0.0005, now + 0.35);
+
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.36);
+    });
+
+    // 2. Глухой стук основания свечи
+    const thud = audioCtx.createOscillator();
+    const thudGain = audioCtx.createGain();
+    thud.type = 'triangle';
+    thud.frequency.setValueAtTime(140, now);
+    thud.frequency.exponentialRampToValueAtTime(45, now + 0.12);
+    thudGain.gain.setValueAtTime(0.22, now);
+    thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+
+    thud.connect(thudGain);
+    thudGain.connect(audioCtx.destination);
+    thud.start(now);
+    thud.stop(now + 0.14);
+}
+
+// Тихий шорох при поклоне
+function playBowRustleSound() {
+    initAudio();
+    const bufferSize = audioCtx.sampleRate * 0.6;
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+        const env = Math.sin((i / bufferSize) * Math.PI);
+        data[i] = (Math.random() * 2 - 1) * env * 0.3;
+    }
+
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = buffer;
+
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 420;
+
+    const gain = audioCtx.createGain();
+    gain.gain.value = 0.08;
+
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+    noise.start();
+}
+
+// --- ИНИЦИАЛИЗАЦИЯ СЦЕНЫ ---
+
+function resize() {
+    width = canvas.width = window.innerWidth;
+    height = canvas.height = window.innerHeight;
+    initSockets();
+}
+window.addEventListener('resize', resize);
+
+function initSockets() {
+    const prevSockets = sockets.slice();
+    sockets = [];
+
+    const cx = width * 0.74;
+    const cy = height * 0.57;
+    const scale = Math.min(width / 1280, height / 720);
+
+    // Меньше слотов: всего 18 ячеек на 3 ярусах
+    const tiers = [
+        { rx: 68 * scale, ry: 22 * scale, yOff: -38 * scale, count: 4 },
+        { rx: 122 * scale, ry: 40 * scale, yOff: -12 * scale, count: 6 },
+        { rx: 178 * scale, ry: 58 * scale, yOff: 18 * scale, count: 8 }
+    ];
+
+    // Индексы 3 пустых слотов (удобно расположенных на переднем плане)
+    const emptyIndices = new Set([2, 7, 14]);
+
+    let idx = 0;
+    tiers.forEach((tier) => {
+        for (let i = 0; i < tier.count; i++) {
+            const angle = (i / tier.count) * Math.PI * 2 + 0.35;
+            const x = cx + Math.cos(angle) * tier.rx;
+            const y = cy + tier.yOff + Math.sin(angle) * tier.ry;
+
+            const isEmpty = emptyIndices.has(idx);
+            const old = prevSockets[idx];
+
+            sockets.push({
+                id: idx,
+                x,
+                y,
+                z: y,
+                scale,
+                lit: old ? old.lit : !isEmpty,
+                isPlayerCandle: old ? old.isPlayerCandle : false,
+                burn: old ? old.burn : (0.65 + Math.random() * 0.35),
+                phase: Math.random() * Math.PI * 2
+            });
+            idx++;
+        }
+    });
+
+    sockets.sort((a, b) => a.z - b.z);
+
+    // Координаты предметов на левом столике
+    const tx = width * 0.17;
+    const ty = height * 0.84;
+    tableCandlePos = {
+        x: tx - 28 * scale,
+        y: ty - 95 * scale,
+        flameX: tx - 28 * scale,
+        flameY: ty - 205 * scale
+    };
+    unlitTableCandlePos = {
+        x: tx + 48 * scale,
+        y: ty - 8 * scale
+    };
+
+    if (!playerCandle.taken && !playerCandle.placed) {
+        playerCandle.x = unlitTableCandlePos.x;
+        playerCandle.y = unlitTableCandlePos.y;
+    }
+}
+
+// --- УПРАВЛЕНИЕ И ДЕЙСТВИЯ ---
+
+function triggerCrossAndBow() {
+    if (fpAnim.active) return;
+    if (gameState !== 'PRE_PRAY' && gameState !== 'POST_PRAY') return;
+
+    initAudio();
+    fpAnim.active = true;
+    fpAnim.progress = 0;
+    actionBtn.disabled = true;
+
+    setTimeout(() => {
+        playBowRustleSound();
+    }, 1100);
+}
+
+actionBtn.addEventListener('click', triggerCrossAndBow);
+window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') {
+        e.preventDefault();
+        triggerCrossAndBow();
+    }
+});
+
+canvas.addEventListener('pointerdown', (e) => {
+    initAudio();
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = e.clientX - rect.left;
+    mouse.y = e.clientY - rect.top;
+    mouse.isDown = true;
+
+    const scale = Math.min(width / 1280, height / 720);
+
+    // Взять свечу со столика
+    if (gameState === 'TAKE_CANDLE' && !playerCandle.taken) {
+        const dx = mouse.x - unlitTableCandlePos.x;
+        const dy = mouse.y - (unlitTableCandlePos.y - 35 * scale);
+        if (Math.hypot(dx, dy) < 65 * scale) {
+            playerCandle.taken = true;
+            playerCandle.x = mouse.x;
+            playerCandle.y = mouse.y;
+            gameState = 'LIGHT_CANDLE';
+            statusText.textContent = 'Поднесите свечу в руке к пламени горящей свечи, чтобы зажечь её';
+        }
+    }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = e.clientX - rect.left;
+    mouse.y = e.clientY - rect.top;
+
+    if (playerCandle.taken && !playerCandle.placed) {
+        playerCandle.x = mouse.x;
+        playerCandle.y = mouse.y;
+    }
+});
+
+canvas.addEventListener('pointerup', () => {
+    mouse.isDown = false;
+
+    // Попытка поставить зажженную свечу в пустой слот
+    if (gameState === 'PLACE_CANDLE' && playerCandle.taken && !playerCandle.placed) {
+        const scale = Math.min(width / 1280, height / 720);
+        const tipX = playerCandle.x;
+        const tipY = playerCandle.y - 30 * scale;
+
+        let nearest = null;
+        let minDist = 42 * scale;
+
+        sockets.forEach(s => {
+            if (!s.lit) {
+                const d = Math.hypot(tipX - s.x, tipY - (s.y - 14 * scale));
+                if (d < minDist) {
+                    minDist = d;
+                    nearest = s;
+                }
+            }
+        });
+
+        if (nearest) {
+            nearest.lit = true;
+            nearest.isPlayerCandle = true;
+            nearest.burn = 1.0;
+
+            playerCandle.placed = true;
+            playerCandle.taken = false;
+            playerCandle.placedSocket = nearest;
+
+            playPlaceCandleSound();
+
+            gameState = 'POST_PRAY';
+            statusText.textContent = 'Свеча поставлена. Теперь совершите завершающее крестное знамение и поклон';
+            actionBtn.textContent = 'Перекреститься и поклониться';
+            actionBtn.disabled = false;
+        }
+    }
+});
+
+// --- ОБНОВЛЕНИЕ ЛОГИКИ ---
+
+function update(dt) {
+    time += dt;
+    const scale = Math.min(width / 1280, height / 720);
+
+    // Обновление анимации крестного знамения и поясного поклона от 1-го лица
+    if (fpAnim.active) {
+        fpAnim.progress += dt * 0.42; // ~2.4 секунды на полный цикл
+        const p = fpAnim.progress;
+
+        // Фаза 1 (0.0 - 0.55): Крестное знамение правой рукой (лоб -> грудь -> правое плечо -> левое плечо)
+        if (p < 0.55) {
+            const cp = p / 0.55;
+            fpAnim.handAlpha = Math.min(1, cp * 5);
+            fpAnim.bowOffsetY = 0;
+            fpAnim.bowScale = 1;
+
+            const forehead = { x: width * 0.50, y: height * 0.24 };
+            const belly    = { x: width * 0.50, y: height * 0.62 };
+            const rightSh  = { x: width * 0.63, y: height * 0.43 };
+            const leftSh   = { x: width * 0.37, y: height * 0.43 };
+
+            if (cp < 0.25) {
+                const t = cp / 0.25;
+                fpAnim.handX = lerp(width * 0.68, forehead.x, easeInOut(t));
+                fpAnim.handY = lerp(height * 0.95, forehead.y, easeInOut(t));
+            } else if (cp < 0.50) {
+                const t = (cp - 0.25) / 0.25;
+                fpAnim.handX = lerp(forehead.x, belly.x, easeInOut(t));
+                fpAnim.handY = lerp(forehead.y, belly.y, easeInOut(t));
+            } else if (cp < 0.75) {
+                const t = (cp - 0.50) / 0.25;
+                fpAnim.handX = lerp(belly.x, rightSh.x, easeInOut(t));
+                fpAnim.handY = lerp(belly.y, rightSh.y, easeInOut(t));
+            } else {
+                const t = (cp - 0.75) / 0.25;
+                fpAnim.handX = lerp(rightSh.x, leftSh.x, easeInOut(t));
+                fpAnim.handY = lerp(rightSh.y, leftSh.y, easeInOut(t));
+            }
+        }
+        // Фаза 2 (0.55 - 1.0): Опускание руки и поясной поклон (камера наклоняется вниз и возвращается)
+        else if (p < 1.0) {
+            const bp = (p - 0.55) / 0.45;
+            fpAnim.handAlpha = Math.max(0, 1 - bp * 3.5);
+            fpAnim.handY += 260 * dt;
+
+            const bowCurve = Math.sin(bp * Math.PI);
+            fpAnim.bowOffsetY = -bowCurve * height * 0.19;
+            fpAnim.bowScale = 1 + bowCurve * 0.08;
+        }
+        // Завершение анимации
+        else {
+            fpAnim.active = false;
+            fpAnim.progress = 0;
+            fpAnim.bowOffsetY = 0;
+            fpAnim.bowScale = 1;
+            fpAnim.handAlpha = 0;
+
+            if (gameState === 'PRE_PRAY') {
+                prePrayCount++;
+                if (prePrayCount < 2) {
+                    statusText.textContent = `Совершите ещё одно крестное знамение и поясной поклон (${prePrayCount} / 2)`;
+                    actionBtn.disabled = false;
+                } else {
+                    gameState = 'TAKE_CANDLE';
+                    statusText.textContent = 'Нажмите на свечу на столике слева, чтобы взять её в руку';
+                    actionBtn.disabled = true;
+                }
+            } else if (gameState === 'POST_PRAY') {
+                postPrayDone = true;
+                gameState = 'DONE';
+                statusText.textContent = 'Ваша свеча горит в храме. Спаси Господи!';
+                actionBtn.disabled = true;
+            }
+        }
+    }
+
+    // Проверка зажигания свечи в руке от любого пламени
+    if (gameState === 'LIGHT_CANDLE' && playerCandle.taken && !playerCandle.lit) {
+        const wickX = playerCandle.x;
+        const wickY = playerCandle.y - 108 * scale;
+
+        // Список всех источников огня (свеча на столе + горящие свечи на подсвечнике)
+        const flames = [{ x: tableCandlePos.flameX, y: tableCandlePos.flameY }];
+        sockets.forEach(s => {
+            if (s.lit) {
+                const h = Math.max(12 * s.scale, 115 * s.scale * s.burn);
+                flames.push({ x: s.x, y: s.y - 14 * s.scale - h - 10 * s.scale });
+            }
+        });
+
+        let nearFlame = false;
+        for (const f of flames) {
+            if (Math.hypot(wickX - f.x, wickY - f.y) < 34 * scale) {
+                nearFlame = true;
+                break;
+            }
+        }
+
+        if (nearFlame) {
+            playerCandle.lightProgress += dt * 1.8;
+            if (playerCandle.lightProgress >= 1) {
+                playerCandle.lit = true;
+                playIgniteSound();
+                gameState = 'PLACE_CANDLE';
+                statusText.textContent = 'Перетащите зажжённую свечу в любую из 3 свободных ячеек на подсвечнике';
+            }
+        } else {
+            playerCandle.lightProgress = Math.max(0, playerCandle.lightProgress - dt);
+        }
+    }
+}
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+function easeInOut(t) { return t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t; }
+
+// --- ОТРИСОВКА КРАСИВОГО ИНТЕРЬЕРА СОБОРА ---
+
+function drawCathedral() {
+    const scale = Math.min(width / 1280, height / 720);
+    const cx = width * 0.5;
+
+    // 1. Глубокий теплый фон каменных стен и сводов
+    const bgGrad = ctx.createRadialGradient(cx, height * 0.35, 30 * scale, cx, height * 0.5, width * 0.85);
+    bgGrad.addColorStop(0, '#3d281a');
+    bgGrad.addColorStop(0.45, '#21150e');
+    bgGrad.addColorStop(0.85, '#120b07');
+    bgGrad.addColorStop(1, '#070403');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    // 2. Перспективные готические нервюрные своды (потолок и арки)
+    const archCount = 5;
+    for (let i = 0; i < archCount; i++) {
+        const t = i / (archCount - 1); // 0 (дальняя) -> 1 (ближняя)
+        const archW = lerp(180 * scale, 640 * scale, t);
+        const archTopY = lerp(height * 0.16, -height * 0.08, t);
+        const pillarBaseY = lerp(height * 0.62, height * 1.05, t);
+
+        // Каменные колонны по бокам
+        ctx.strokeStyle = `rgba(38, 24, 16, ${0.4 + t * 0.6})`;
+        ctx.lineWidth = lerp(6 * scale, 26 * scale, t);
+
+        // Стрельчатая готическая арка
+        ctx.beginPath();
+        ctx.moveTo(cx - archW, pillarBaseY);
+        ctx.lineTo(cx - archW, height * 0.45);
+        ctx.quadraticCurveTo(cx - archW * 0.85, archTopY + 50 * scale, cx, archTopY);
+        ctx.quadraticCurveTo(cx + archW * 0.85, archTopY + 50 * scale, cx + archW, height * 0.45);
+        ctx.lineTo(cx + archW, pillarBaseY);
+        ctx.stroke();
+
+        // Ребра свода (нервюры), сходящиеся к замковому камню
+        ctx.strokeStyle = `rgba(58, 38, 24, ${0.35 + t * 0.5})`;
+        ctx.lineWidth = lerp(2 * scale, 9 * scale, t);
+        ctx.beginPath();
+        ctx.moveTo(cx - archW, height * 0.42);
+        ctx.quadraticCurveTo(cx - archW * 0.3, archTopY - 20 * scale, cx, archTopY);
+        ctx.moveTo(cx + archW, height * 0.42);
+        ctx.quadraticCurveTo(cx + archW * 0.3, archTopY - 20 * scale, cx, archTopY);
+        ctx.stroke();
+    }
+
+    // 3. Боковые нефы и витражи слева и справа
+    drawStainedGlassWindow(width * 0.16, height * 0.56, 72 * scale, 220 * scale, scale, true);
+    drawStainedGlassWindow(width * 0.86, height * 0.54, 72 * scale, 220 * scale, scale, true);
+
+    // 4. Главные высокие алтарные витражи в центре (3 стрельчатых окна)
+    drawStainedGlassWindow(cx - 86 * scale, height * 0.38, 62 * scale, 270 * scale, scale, false);
+    drawStainedGlassWindow(cx, height * 0.36, 76 * scale, 310 * scale, scale, false);
+    drawStainedGlassWindow(cx + 86 * scale, height * 0.38, 62 * scale, 270 * scale, scale, false);
+
+    // 5. Мягкие световые лучи от центральных витражей
+    ctx.save();
+    const rayGrad = ctx.createLinearGradient(cx, height * 0.2, cx, height * 0.85);
+    rayGrad.addColorStop(0, 'rgba(255, 210, 140, 0.11)');
+    rayGrad.addColorStop(1, 'rgba(255, 190, 110, 0)');
+    ctx.fillStyle = rayGrad;
+    ctx.beginPath();
+    ctx.moveTo(cx - 120 * scale, height * 0.25);
+    ctx.lineTo(cx + 120 * scale, height * 0.25);
+    ctx.lineTo(cx + 340 * scale, height * 0.95);
+    ctx.lineTo(cx - 340 * scale, height * 0.95);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // 6. Резной деревянный алтарь (ретабло) и ступени в центре
+    const altarW = 240 * scale;
+    const altarY = height * 0.62;
+    ctx.fillStyle = '#1c110a';
+    ctx.fillRect(cx - altarW / 2, altarY - 65 * scale, altarW, 130 * scale);
+
+    // Золотые элементы и башенки алтаря
+    ctx.strokeStyle = '#6e4e23';
+    ctx.lineWidth = 2 * scale;
+    for (let i = -3; i <= 3; i++) {
+        const px = cx + i * 32 * scale;
+        ctx.strokeRect(px - 10 * scale, altarY - 58 * scale, 20 * scale, 55 * scale);
+        // Острые готические шпили
+        ctx.beginPath();
+        ctx.moveTo(px - 11 * scale, altarY - 58 * scale);
+        ctx.lineTo(px, altarY - 82 * scale);
+        ctx.lineTo(px + 11 * scale, altarY - 58 * scale);
+        ctx.stroke();
+    }
+
+    // Алтарные свечи вдали
+    for (let i = -2; i <= 2; i++) {
+        if (i === 0) continue;
+        const ax = cx + i * 38 * scale;
+        const ay = altarY - 10 * scale;
+        ctx.fillStyle = '#f5d77f';
+        ctx.beginPath();
+        ctx.arc(ax, ay, 3 * scale, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    // 7. Деревянные церковные скамьи (ряды слева и справа от центрального прохода)
+    for (let row = 0; row < 5; row++) {
+        const rt = row / 4;
+        const rowY = lerp(height * 0.67, height * 0.88, rt);
+        const aisleGap = lerp(45 * scale, 130 * scale, rt);
+        const benchW = lerp(90 * scale, 240 * scale, rt);
+        const benchH = lerp(18 * scale, 42 * scale, rt);
+
+        ctx.fillStyle = '#170d08';
+        ctx.strokeStyle = '#362115';
+        ctx.lineWidth = 1.5 * scale;
+
+        // Левая скамья
+        ctx.fillRect(cx - aisleGap - benchW, rowY, benchW, benchH);
+        ctx.strokeRect(cx - aisleGap - benchW, rowY, benchW, benchH);
+
+        // Правая скамья
+        ctx.fillRect(cx + aisleGap, rowY, benchW, benchH);
+        ctx.strokeRect(cx + aisleGap, rowY, benchW, benchH);
+    }
+
+    // 8. Большой подвесной крест с распятием в центре нефа (как на картинке)
+    const crossX = cx;
+    const crossY = height * 0.34;
+    // Трос подвеса
+    ctx.strokeStyle = 'rgba(15, 10, 7, 0.8)';
+    ctx.lineWidth = 2 * scale;
+    ctx.beginPath();
+    ctx.moveTo(crossX, 0);
+    ctx.lineTo(crossX, crossY - 75 * scale);
+    ctx.stroke();
+
+    // Дерево креста с золотой окантовкой
+    ctx.fillStyle = '#1c1009';
+    ctx.strokeStyle = '#7a5926';
+    ctx.lineWidth = 2 * scale;
+
+    // Вертикальная балка
+    ctx.fillRect(crossX - 7 * scale, crossY - 75 * scale, 14 * scale, 165 * scale);
+    ctx.strokeRect(crossX - 7 * scale, crossY - 75 * scale, 14 * scale, 165 * scale);
+    // Горизонтальная перекладина
+    ctx.fillRect(crossX - 56 * scale, crossY - 32 * scale, 112 * scale, 13 * scale);
+    ctx.strokeRect(crossX - 56 * scale, crossY - 32 * scale, 112 * scale, 13 * scale);
+
+    // Фигура распятия (силуэт с мягким отблеском)
+    ctx.fillStyle = '#8c693a';
+    ctx.beginPath();
+    ctx.arc(crossX, crossY - 16 * scale, 4.5 * scale, 0, Math.PI * 2); // голова
+    ctx.fillRect(crossX - 3 * scale, crossY - 10 * scale, 6 * scale, 34 * scale); // торс
+    ctx.fill();
+}
+
+function drawStainedGlassWindow(x, y, w, h, scale, isSide) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(x - w / 2, y + h / 2);
+    ctx.lineTo(x - w / 2, y - h * 0.22);
+    ctx.quadraticCurveTo(x, y - h * 0.65, x + w / 2, y - h * 0.22);
+    ctx.lineTo(x + w / 2, y + h / 2);
+    ctx.closePath();
+
+    // Каменная рама
+    ctx.lineWidth = 6 * scale;
+    ctx.strokeStyle = '#140c08';
+    ctx.stroke();
+    ctx.clip();
+
+    // Мозаика витража (красный, кобальтовый синий, янтарный, изумрудный)
+    const palette = ['#8f241e', '#234478', '#b87b28', '#225943', '#6e2142'];
+    const rows = 10;
+    const cols = 4;
+    const cellW = w / cols;
+    const cellH = h / rows;
+
+    for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+            const colorIdx = (r * 3 + c * 2 + (isSide ? 1 : 0)) % palette.length;
+            ctx.fillStyle = palette[colorIdx];
+            ctx.fillRect(x - w / 2 + c * cellW, y - h / 2 + r * cellH, cellW + 1, cellH + 1);
+        }
+    }
+
+    // Внутреннее свечение стекла
+    const glow = ctx.createRadialGradient(x, y, 5 * scale, x, y, h * 0.65);
+    glow.addColorStop(0, 'rgba(255, 230, 170, 0.35)');
+    glow.addColorStop(1, 'rgba(10, 6, 4, 0.55)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(x - w, y - h, w * 2, h * 2);
+
+    // Свинцовый переплет витража
+    ctx.strokeStyle = '#120b07';
+    ctx.lineWidth = 2 * scale;
+    for (let c = 1; c < cols; c++) {
+        ctx.beginPath();
+        ctx.moveTo(x - w / 2 + c * cellW, y - h);
+        ctx.lineTo(x - w / 2 + c * cellW, y + h);
+        ctx.stroke();
+    }
+    for (let r = 1; r < rows; r++) {
+        ctx.beginPath();
+        ctx.moveTo(x - w, y - h / 2 + r * cellH);
+        ctx.lineTo(x + w, y - h / 2 + r * cellH);
+        ctx.stroke();
+    }
+
+    ctx.restore();
+}
+
+// --- СТОЛИК СЛЕВА И СВЕЧИ НА НЁМ ---
+
+function drawLeftTable() {
+    const scale = Math.min(width / 1280, height / 720);
+    const tx = width * 0.17;
+    const ty = height * 0.84;
+
+    // Ножка стола
+    ctx.fillStyle = '#24130b';
+    ctx.fillRect(tx - 26 * scale, ty, 52 * scale, height - ty);
+
+    // Столешница
+    const topGrad = ctx.createLinearGradient(tx - 190 * scale, ty, tx + 190 * scale, ty);
+    topGrad.addColorStop(0, '#452819');
+    topGrad.addColorStop(0.5, '#6e422b');
+    topGrad.addColorStop(1, '#331c11');
+
+    ctx.fillStyle = topGrad;
+    ctx.beginPath();
+    ctx.ellipse(tx, ty, 200 * scale, 50 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#24130b';
+    ctx.lineWidth = 6 * scale;
+    ctx.beginPath();
+    ctx.ellipse(tx, ty + 4 * scale, 200 * scale, 50 * scale, 0, 0.05, Math.PI - 0.05);
+    ctx.stroke();
+
+    // Деревянный стакан-подсвечник (как на картинке слева)
+    const hx = tableCandlePos.x;
+    const hy = ty - 4 * scale;
+    const woodGrad = ctx.createLinearGradient(hx - 35 * scale, hy, hx + 35 * scale, hy);
+    woodGrad.addColorStop(0, '#965d3f');
+    woodGrad.addColorStop(0.4, '#d9966e');
+    woodGrad.addColorStop(1, '#663a23');
+
+    ctx.fillStyle = woodGrad;
+    ctx.beginPath();
+    ctx.ellipse(hx, hy, 35 * scale, 11 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(hx - 23 * scale, hy - 5 * scale);
+    ctx.quadraticCurveTo(hx - 37 * scale, hy - 52 * scale, hx - 25 * scale, hy - 91 * scale);
+    ctx.lineTo(hx + 25 * scale, hy - 91 * scale);
+    ctx.quadraticCurveTo(hx + 37 * scale, hy - 52 * scale, hx + 23 * scale, hy - 5 * scale);
+    ctx.fill();
+
+    ctx.fillStyle = '#522c19';
+    ctx.beginPath();
+    ctx.ellipse(hx, hy - 91 * scale, 25 * scale, 7 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Эталонная горящая свеча в деревянном подсвечнике
+    drawCandle(hx, hy - 91 * scale, scale * 1.1, 0.95, 0, true);
+
+    // Незажжённая свеча игрока, лежащая/стоящая рядом на столике (пока не взята)
+    if (!playerCandle.taken && !playerCandle.placed) {
+        const ux = unlitTableCandlePos.x;
+        const uy = unlitTableCandlePos.y;
+
+        // Подсветка подсказки, когда пора брать свечу
+        if (gameState === 'TAKE_CANDLE') {
+            const pulse = 0.5 + 0.5 * Math.sin(time * 5);
+            const aura = ctx.createRadialGradient(ux, uy - 45 * scale, 5, ux, uy - 45 * scale, 55 * scale);
+            aura.addColorStop(0, `rgba(255, 220, 120, ${0.25 + pulse * 0.2})`);
+            aura.addColorStop(1, 'rgba(255, 220, 120, 0)');
+            ctx.fillStyle = aura;
+            ctx.beginPath();
+            ctx.arc(ux, uy - 45 * scale, 55 * scale, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
+        drawCandle(ux, uy, scale * 1.05, 1.0, 1, false);
+    }
+}
+
+// --- БОЛЬШОЙ ЛАТУННЫЙ ПОДСВЕЧНИК СПРАВА ---
+
+function drawCandelabra() {
+    const cx = width * 0.74;
+    const cy = height * 0.57;
+    const scale = Math.min(width / 1280, height / 720);
+
+    const brassGrad = ctx.createLinearGradient(cx - 210 * scale, cy, cx + 210 * scale, cy);
+    brassGrad.addColorStop(0, '#695320');
+    brassGrad.addColorStop(0.3, '#e6c86a');
+    brassGrad.addColorStop(0.5, '#fff3b0');
+    brassGrad.addColorStop(0.75, '#b59132');
+    brassGrad.addColorStop(1, '#4f3d14');
+
+    // Нижняя стойка
+    ctx.fillStyle = brassGrad;
+    ctx.fillRect(cx - 18 * scale, cy + 60 * scale, 36 * scale, height - cy);
+
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 115 * scale, 36 * scale, 20 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Нижняя чаша с рельефом
+    ctx.fillStyle = '#473612';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 34 * scale, 195 * scale, 68 * scale, 0, 0, Math.PI);
+    ctx.fill();
+
+    // 3 яруса-диска
+    const discs = [
+        { rx: 192 * scale, ry: 64 * scale, y: cy + 24 * scale },
+        { rx: 136 * scale, ry: 46 * scale, y: cy - 6 * scale },
+        { rx: 82 * scale, ry: 28 * scale, y: cy - 34 * scale }
+    ];
+
+    discs.forEach(d => {
+        ctx.fillStyle = brassGrad;
+        ctx.beginPath();
+        ctx.ellipse(cx, d.y, d.rx, d.ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = '#42310f';
+        ctx.lineWidth = 2 * scale;
+        ctx.stroke();
+    });
+
+    // Центральный витой столб
+    const poleTop = cy - 215 * scale;
+    const poleBot = cy - 34 * scale;
+    const poleW = 20 * scale;
+
+    const poleGrad = ctx.createLinearGradient(cx - poleW, 0, cx + poleW, 0);
+    poleGrad.addColorStop(0, '#634d1b');
+    poleGrad.addColorStop(0.4, '#f7de83');
+    poleGrad.addColorStop(1, '#4a3811');
+
+    ctx.fillStyle = poleGrad;
+    ctx.fillRect(cx - poleW, poleTop, poleW * 2, poleBot - poleTop);
+
+    ctx.strokeStyle = '#574114';
+    ctx.lineWidth = 4 * scale;
+    for (let y = poleTop + 10 * scale; y < poleBot; y += 14 * scale) {
+        ctx.beginPath();
+        ctx.moveTo(cx - poleW, y);
+        ctx.lineTo(cx + poleW, y + 8 * scale);
+        ctx.stroke();
+    }
+
+    // Верхняя красная лампада
+    const lampY = poleTop - 15 * scale;
+    ctx.fillStyle = '#8f1111';
+    ctx.beginPath();
+    ctx.moveTo(cx - 23 * scale, lampY - 24 * scale);
+    ctx.lineTo(cx + 23 * scale, lampY - 24 * scale);
+    ctx.lineTo(cx + 15 * scale, lampY + 14 * scale);
+    ctx.lineTo(cx - 15 * scale, lampY + 14 * scale);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = brassGrad;
+    ctx.beginPath();
+    ctx.ellipse(cx, lampY + 14 * scale, 21 * scale, 8 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+}
+
+function drawCandle(x, y, scale, burn, phase, isLit) {
+    const maxH = 112 * scale;
+    const h = Math.max(14 * scale, maxH * burn);
+    const w = 6.5 * scale;
+
+    // Воск
+    const waxGrad = ctx.createLinearGradient(x - w, y, x + w, y);
+    waxGrad.addColorStop(0, '#b08419');
+    waxGrad.addColorStop(0.4, '#f5cc4e');
+    waxGrad.addColorStop(1, '#855f0b');
+
+    ctx.fillStyle = waxGrad;
+    ctx.fillRect(x - w / 2, y - h, w, h);
+
+    // Фитиль
+    const topY = y - h;
+    ctx.strokeStyle = '#170f08';
+    ctx.lineWidth = 1.6 * scale;
+    ctx.beginPath();
+    ctx.moveTo(x, topY);
+    ctx.lineTo(x, topY - 6 * scale);
+    ctx.stroke();
+
+    if (!isLit) return;
+
+    // Пламя
+    const flickerX = Math.sin(time * 8 + phase) * 1.5 * scale;
+    const flickerY = Math.cos(time * 11 + phase) * 2 * scale;
+    const flameY = topY - 6 * scale;
+
+    const glow = ctx.createRadialGradient(x, flameY - 10 * scale, 1, x, flameY - 10 * scale, 46 * scale);
+    glow.addColorStop(0, 'rgba(255, 225, 130, 0.48)');
+    glow.addColorStop(0.5, 'rgba(255, 160, 40, 0.14)');
+    glow.addColorStop(1, 'rgba(255, 140, 0, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(x, flameY - 10 * scale, 46 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ff9900';
+    ctx.beginPath();
+    ctx.moveTo(x, flameY);
+    ctx.quadraticCurveTo(x - 6 * scale, flameY - 10 * scale, x + flickerX, flameY - 24 * scale + flickerY);
+    ctx.quadraticCurveTo(x + 6 * scale, flameY - 10 * scale, x, flameY);
+    ctx.fill();
+
+    ctx.fillStyle = '#fffce8';
+    ctx.beginPath();
+    ctx.moveTo(x, flameY - 2 * scale);
+    ctx.quadraticCurveTo(x - 3 * scale, flameY - 8 * scale, x + flickerX * 0.5, flameY - 16 * scale + flickerY * 0.5);
+    ctx.quadraticCurveTo(x + 3 * scale, flameY - 8 * scale, x, flameY - 2 * scale);
+    ctx.fill();
+}
+
+function drawSocketsAndCandles() {
+    sockets.forEach(s => {
+        const sw = 8.5 * s.scale;
+        const sh = 14 * s.scale;
+
+        // Подсветка 3 пустых слотов, когда игрок держит зажжённую свечу
+        if (!s.lit && gameState === 'PLACE_CANDLE') {
+            const pulse = 0.5 + 0.5 * Math.sin(time * 6);
+            ctx.fillStyle = `rgba(255, 230, 130, ${0.35 + pulse * 0.35})`;
+            ctx.beginPath();
+            ctx.arc(s.x, s.y - sh, 15 * s.scale, 0, Math.PI * 2);
+            ctx.fill();
+        }
+
+        // Латунный стаканчик
+        ctx.fillStyle = '#876820';
+        ctx.fillRect(s.x - sw / 2, s.y - sh, sw, sh);
+        ctx.fillStyle = '#dbb74c';
+        ctx.fillRect(s.x - sw / 2, s.y - sh, sw * 0.4, sh);
+
+        ctx.fillStyle = '#291e07';
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y - sh, sw / 2, 2.5 * s.scale, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (s.lit) {
+            drawCandle(s.x, s.y - sh, s.scale * 1.05, s.burn, s.phase, true);
+            // Чужие свечи горят медленно; свеча игрока тоже постепенно тает
+            s.burn = Math.max(0.15, s.burn - 0.000012);
+        }
+    });
+}
+
+// --- РУКИ ОТ ПЕРВОГО ЛИЦА ---
+
+// Правая рука со свечой (когда игрок держит и перетаскивает свечу)
+function drawFirstPersonHandWithCandle() {
+    if (!playerCandle.taken || playerCandle.placed) return;
+
+    const scale = Math.min(width / 1280, height / 720);
+    const hx = playerCandle.x;
+    const hy = playerCandle.y;
+
+    // 1. Рисуем саму свечу в руке
+    drawCandle(hx, hy, scale * 1.05, 1.0, 2.5, playerCandle.lit);
+
+    // 2. Предплечье и манжет от правого нижнего угла экрана (вид от 1-го лица)
+    const shoulderX = width * 0.82;
+    const shoulderY = height * 1.15;
+
+    ctx.save();
+    // Рукав тёмной одежды
+    ctx.strokeStyle = '#1b1614';
+    ctx.lineWidth = 52 * scale;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(shoulderX, shoulderY);
+    ctx.quadraticCurveTo(hx + 70 * scale, hy + 110 * scale, hx + 18 * scale, hy + 16 * scale);
+    ctx.stroke();
+
+    // Кожа запястья
+    ctx.strokeStyle = '#d4a381';
+    ctx.lineWidth = 32 * scale;
+    ctx.beginPath();
+    ctx.moveTo(hx + 34 * scale, hy + 38 * scale);
+    ctx.lineTo(hx + 10 * scale, hy + 2 * scale);
+    ctx.stroke();
+
+    // Пальцы, обхватывающие нижнюю часть свечи
+    const fingerColor = '#dfa985';
+    const fingerShadow = '#b8825e';
+    for (let i = 0; i < 3; i++) {
+        const fy = hy - (6 - i * 9) * scale;
+        ctx.fillStyle = fingerColor;
+        ctx.strokeStyle = fingerShadow;
+        ctx.lineWidth = 1.5 * scale;
+        ctx.beginPath();
+        ctx.roundRect(hx - 8 * scale, fy - 4 * scale, 22 * scale, 8 * scale, 4 * scale);
+        ctx.fill();
+        ctx.stroke();
+    }
+
+    // Большой палец спереди
+    ctx.fillStyle = '#e6b491';
+    ctx.beginPath();
+    ctx.ellipse(hx + 4 * scale, hy - 8 * scale, 6 * scale, 11 * scale, -0.35, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+}
+
+// Правая рука, сложенная в троеперстие для крестного знамения (вид от 1-го лица)
+function drawFirstPersonCrossingHand() {
+    if (!fpAnim.active || fpAnim.handAlpha <= 0.01) return;
+
+    const scale = Math.min(width / 1280, height / 720);
+    const hx = fpAnim.handX;
+    const hy = fpAnim.handY;
+
+    ctx.save();
+    ctx.globalAlpha = fpAnim.handAlpha;
+
+    const shoulderX = width * 0.78;
+    const shoulderY = height * 1.15;
+
+    // Рукав от правого нижнего угла к точке крестного знамения
+    ctx.strokeStyle = '#1b1614';
+    ctx.lineWidth = 58 * scale;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(shoulderX, shoulderY);
+    ctx.quadraticCurveTo(hx + 85 * scale, hy + 130 * scale, hx + 22 * scale, hy + 38 * scale);
+    ctx.stroke();
+
+    // Кисть руки
+    ctx.fillStyle = '#d9a482';
+    ctx.beginPath();
+    ctx.ellipse(hx + 12 * scale, hy + 22 * scale, 18 * scale, 26 * scale, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Троеперстие (большой, указательный и средний пальцы сложены вместе вверх)
+    ctx.fillStyle = '#e8b695';
+    ctx.beginPath();
+    ctx.ellipse(hx - 2 * scale, hy - 6 * scale, 8 * scale, 16 * scale, -0.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Прижатые безымянный и мизинец
+    ctx.fillStyle = '#c48f6c';
+    ctx.beginPath();
+    ctx.ellipse(hx + 16 * scale, hy + 12 * scale, 8 * scale, 11 * scale, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+}
+
+// --- ГЛАВНЫЙ ЦИКЛ ОТРИСОВКИ ---
+
+let lastTime = performance.now();
+function loop(now) {
+    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+
+    update(dt);
+
+    ctx.clearRect(0, 0, width, height);
+
+    // Применяем наклон/смещение камеры от 1-го лица во время поясного поклона
+    ctx.save();
+    if (fpAnim.bowOffsetY !== 0 || fpAnim.bowScale !== 1) {
+        ctx.translate(width / 2, height / 2);
+        ctx.scale(fpAnim.bowScale, fpAnim.bowScale);
+        ctx.translate(-width / 2, -height / 2 + fpAnim.bowOffsetY);
+    }
+
+    drawCathedral();
+    drawLeftTable();
+    drawCandelabra();
+    drawSocketsAndCandles();
+    drawFirstPersonHandWithCandle();
+
+    ctx.restore();
+
+    // Рука при крестном знамении рисуется поверх сцены
+    drawFirstPersonCrossingHand();
+
+    requestAnimationFrame(loop);
+}
+
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
